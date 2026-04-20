@@ -118,9 +118,10 @@ func (rf *Raft) replicateToFollower(server int) {
 	}
 
 	term := rf.currentTerm
-	prevLogIndex := 0
-	prevLogTerm := rf.log[0].Term
-	entries := append([]LogEntry(nil), rf.log[1:]...)
+	nextIndex := rf.nextIndex[server]
+	prevLogIndex := nextIndex - 1
+	prevLogTerm := rf.log[prevLogIndex].Term
+	entries := append([]LogEntry(nil), rf.log[nextIndex:]...)
 	leaderCommit := rf.commitIndex
 	rf.mu.Unlock()
 
@@ -151,11 +152,17 @@ func (rf *Raft) replicateToFollower(server int) {
 
 	// if reply is successful, update match index and next index for follower, and update commit index if possible
 	if reply.Success {
-		matchIndex := rf.lastLogIndex()
+		matchIndex := args.PrevLogIndex + len(args.Entries)
 		rf.matchIndex[server] = matchIndex
 		rf.nextIndex[server] = matchIndex + 1
 		rf.updateCommitIndex()
+		return
 	}
+
+	if rf.nextIndex[server] > 1 {
+		rf.nextIndex[server]--
+	}
+	go rf.replicateToFollower(server)
 }
 
 func (rf *Raft) lastLogIndex() int {
