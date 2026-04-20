@@ -21,6 +21,40 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 
 	rf.resetElectionTimer()
 	reply.Term = rf.currentTerm
+
+	// check if prev log index and term match
+	if args.PrevLogIndex >= len(rf.log) {
+		return
+	}
+
+	if args.PrevLogIndex >= 0 && rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+		return
+	}
+	// prev log index and term match, append new entries
+	insertIndex := args.PrevLogIndex + 1
+	for i, entry := range args.Entries {
+		logIndex := insertIndex + i
+		// if log index is beyond current log, append new entrys
+		if logIndex >= len(rf.log) {
+			rf.log = append(rf.log, args.Entries[i:]...)
+			rf.persist()
+			break
+		}
+		// if log index is within current log but term doesn't match, delete existing entry and append new entrys
+		if rf.log[logIndex].Term != entry.Term {
+			// delete existings entries from log index and append new entrys
+			rf.log = append(rf.log[:logIndex], args.Entries[i:]...)
+			rf.persist()
+			break
+		}
+	}
+
+	lastNewEntryIndex := args.PrevLogIndex + len(args.Entries)
+	// update commit index with leader commit index, but not beyond last new entry index
+	if args.LeaderCommit > rf.commitIndex {
+		rf.commitIndex = min(args.LeaderCommit, lastNewEntryIndex)
+	}
+
 	reply.Success = true
 }
 
@@ -37,41 +71,67 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 // term. the third return value is true if this server believes it is
 // the leader.
 func (rf *Raft) Start(command interface{}) (int, int, bool) {
-	index := -1
-	term := -1
-	isLeader := true
-
 	// Your code here (2B).
+	rf.mu.Lock()
+	if rf.state != Leader {
+		term := rf.currentTerm
+		rf.mu.Unlock()
+		return -1, term, false
+	}
 
-	return index, term, isLeader
+	term := rf.currentTerm
+	rf.log = append(rf.log, LogEntry{Term: term, Command: command})
+	index := rf.lastLogIndex()
+	// match index is the index of the highest log entry known to be replicated on server i (initialized to 0, increases monotonically)
+	rf.matchIndex[rf.me] = index
+	// next index is the index of the next log entry to send to server i (initialized to leader last log index + 1)
+	rf.nextIndex[rf.me] = index + 1
+
+	rf.persist()
+	rf.mu.Unlock()
+
+	rf.replicateToAllFollowers()
+
+	return index, term, true
 }
 
 func (rf *Raft) replicateToAllFollowers() {
 	if rf.state != Leader {
 		return
 	}
-	term := rf.currentTerm
-	prevLogIndex := rf.lastLogIndex()
-	prevLogTerm := rf.lastLogTerm()
-	leaderCommit := rf.commitIndex
 	rf.lastHeartbeatSent = time.Now()
 
 	for server := range rf.peers {
 		if server == rf.me {
 			continue
 		}
-		args := &AppendEntriesArgs{
-			Term:         term,
-			LeaderId:     rf.me,
-			PrevLogIndex: prevLogIndex,
-			PrevLogTerm:  prevLogTerm,
-			LeaderCommit: leaderCommit,
-		}
-		go rf.sendHeartbeat(server, args, term)
+		// send append entries to followers in parallel and wait for their replies to update match index and commit index
+		go rf.replicateToFollower(server)
 	}
 }
 
-func (rf *Raft) sendHeartbeat(server int, args *AppendEntriesArgs, term int) {
+func (rf *Raft) replicateToFollower(server int) {
+	rf.mu.Lock()
+	if rf.state != Leader {
+		rf.mu.Unlock()
+		return
+	}
+
+	term := rf.currentTerm
+	prevLogIndex := 0
+	prevLogTerm := rf.log[0].Term
+	entries := append([]LogEntry(nil), rf.log[1:]...)
+	leaderCommit := rf.commitIndex
+	rf.mu.Unlock()
+
+	args := &AppendEntriesArgs{
+		Term:         term,
+		LeaderId:     rf.me,
+		PrevLogIndex: prevLogIndex,
+		PrevLogTerm:  prevLogTerm,
+		Entries:      entries,
+		LeaderCommit: leaderCommit,
+	}
 	reply := &AppendEntriesReply{}
 	if !rf.sendAppendEntries(server, args, reply) {
 		return
@@ -88,6 +148,14 @@ func (rf *Raft) sendHeartbeat(server int, args *AppendEntriesArgs, term int) {
 	if rf.currentTerm != term || rf.state != Leader {
 		return
 	}
+
+	// if reply is successful, update match index and next index for follower, and update commit index if possible
+	if reply.Success {
+		matchIndex := rf.lastLogIndex()
+		rf.matchIndex[server] = matchIndex
+		rf.nextIndex[server] = matchIndex + 1
+		rf.updateCommitIndex()
+	}
 }
 
 func (rf *Raft) lastLogIndex() int {
@@ -102,4 +170,60 @@ func (rf *Raft) lastLogTerm() int {
 		return 0
 	}
 	return rf.log[len(rf.log)-1].Term
+}
+
+func (rf *Raft) updateCommitIndex() {
+	// try to commit log entries from the last log index down to the current commit index + 1, and update commit index if an entry is replicated on majority of servers
+	for index := rf.lastLogIndex(); index > rf.commitIndex; index-- {
+		if rf.log[index].Term != rf.currentTerm {
+			continue
+		}
+
+		replicated := 1
+		for server := range rf.peers {
+			if server == rf.me {
+				continue
+			}
+			// count how many servers have replicated log entries up to index
+			if rf.matchIndex[server] >= index {
+				replicated++
+			}
+		}
+		// if is replicated on majority of servers, update commit index
+		if replicated >= len(rf.peers)/2+1 {
+			rf.commitIndex = index
+			return
+		}
+	}
+}
+
+func (rf *Raft) applyCommittedEntries() {
+	// goroutine that continuously applies committed log entries to the state machine and sends apply messages to the apply channel
+	for !rf.killed() {
+		rf.mu.Lock()
+		messages := make([]ApplyMsg, 0)
+		// apply log entries from the last applied index + 1 to the commit index, and update last applied index
+		for rf.lastApplied < rf.commitIndex {
+			rf.lastApplied++
+			messages = append(messages, ApplyMsg{
+				CommandValid: true,
+				Command:      rf.log[rf.lastApplied].Command,
+				CommandIndex: rf.lastApplied,
+			})
+		}
+		rf.mu.Unlock()
+
+		for _, msg := range messages {
+			rf.applyCh <- msg
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func min(a int, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
