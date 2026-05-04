@@ -23,33 +23,42 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	reply.Term = rf.currentTerm
 
 	// check if prev log index and term match
-	if args.PrevLogIndex >= len(rf.log) {
+	if args.PrevLogIndex < rf.lastIncludedIndex {
+		return
+	}
+	if args.PrevLogIndex > rf.lastLogIndex() {
 		return
 	}
 
-	if args.PrevLogIndex >= 0 && rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+	if rf.termAt(args.PrevLogIndex) != args.PrevLogTerm {
 		return
 	}
 	// prev log index and term match, append new entries
 	insertIndex := args.PrevLogIndex + 1
 	for i, entry := range args.Entries {
 		logIndex := insertIndex + i
+		logPosition := rf.logPosition(logIndex)
 		// if log index is beyond current log, append new entrys
-		if logIndex >= len(rf.log) {
+		if logPosition >= len(rf.log) {
 			rf.log = append(rf.log, args.Entries[i:]...)
 			rf.persist()
 			break
 		}
 		// if log index is within current log but term doesn't match, delete existing entry and append new entrys
-		if rf.log[logIndex].Term != entry.Term {
+		if rf.log[logPosition].Term != entry.Term {
 			// delete existings entries from log index and append new entrys
-			rf.log = append(rf.log[:logIndex], args.Entries[i:]...)
+			newLog := make([]LogEntry, logPosition, logPosition+len(args.Entries[i:]))
+			copy(newLog, rf.log[:logPosition])
+			rf.log = append(newLog, args.Entries[i:]...)
 			rf.persist()
 			break
 		}
 	}
 
-	lastNewEntryIndex := args.PrevLogIndex + len(args.Entries)
+	lastNewEntryIndex := args.PrevLogIndex
+	if len(args.Entries) > 0 {
+		lastNewEntryIndex = args.PrevLogIndex + len(args.Entries)
+	}
 	// update commit index with leader commit index, but not beyond last new entry index
 	if args.LeaderCommit > rf.commitIndex {
 		rf.commitIndex = min(args.LeaderCommit, lastNewEntryIndex)
@@ -120,8 +129,8 @@ func (rf *Raft) replicateToFollower(server int) {
 	term := rf.currentTerm
 	nextIndex := rf.nextIndex[server]
 	prevLogIndex := nextIndex - 1
-	prevLogTerm := rf.log[prevLogIndex].Term
-	entries := append([]LogEntry(nil), rf.log[nextIndex:]...)
+	prevLogTerm := rf.termAt(prevLogIndex)
+	entries := append([]LogEntry(nil), rf.log[rf.logPosition(nextIndex):]...)
 	leaderCommit := rf.commitIndex
 	rf.mu.Unlock()
 
@@ -159,7 +168,7 @@ func (rf *Raft) replicateToFollower(server int) {
 		return
 	}
 
-	if rf.nextIndex[server] > 1 {
+	if rf.nextIndex[server] > rf.lastIncludedIndex+1 {
 		rf.nextIndex[server]--
 	}
 	go rf.replicateToFollower(server)
@@ -167,22 +176,33 @@ func (rf *Raft) replicateToFollower(server int) {
 
 func (rf *Raft) lastLogIndex() int {
 	if len(rf.log) == 0 {
-		return -1
+		return rf.lastIncludedIndex
 	}
-	return len(rf.log) - 1
+	return rf.lastIncludedIndex + len(rf.log) - 1
 }
 
 func (rf *Raft) lastLogTerm() int {
 	if len(rf.log) == 0 {
-		return 0
+		return rf.lastIncludedTerm
 	}
 	return rf.log[len(rf.log)-1].Term
+}
+
+func (rf *Raft) logPosition(index int) int {
+	return index - rf.lastIncludedIndex
+}
+
+func (rf *Raft) termAt(index int) int {
+	if index == rf.lastIncludedIndex {
+		return rf.lastIncludedTerm
+	}
+	return rf.log[rf.logPosition(index)].Term
 }
 
 func (rf *Raft) updateCommitIndex() {
 	// try to commit log entries from the last log index down to the current commit index + 1, and update commit index if an entry is replicated on majority of servers
 	for index := rf.lastLogIndex(); index > rf.commitIndex; index-- {
-		if rf.log[index].Term != rf.currentTerm {
+		if rf.termAt(index) != rf.currentTerm {
 			continue
 		}
 
@@ -212,9 +232,12 @@ func (rf *Raft) applyCommittedEntries() {
 		// apply log entries from the last applied index + 1 to the commit index, and update last applied index
 		for rf.lastApplied < rf.commitIndex {
 			rf.lastApplied++
+			if rf.lastApplied == rf.lastIncludedIndex {
+				continue
+			}
 			messages = append(messages, ApplyMsg{
 				CommandValid: true,
-				Command:      rf.log[rf.lastApplied].Command,
+				Command:      rf.log[rf.logPosition(rf.lastApplied)].Command,
 				CommandIndex: rf.lastApplied,
 			})
 		}
