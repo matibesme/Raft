@@ -71,6 +71,10 @@ type Raft struct {
 	currentTerm int
 	votedFor    int
 	log         []LogEntry
+	snapshot    []byte
+
+	lastIncludedIndex int
+	lastIncludedTerm  int
 
 	commitIndex int
 	lastApplied int
@@ -152,15 +156,26 @@ func (rf *Raft) readPersist(data []byte) {
 	var currentTerm int
 	var votedFor int
 	var logEntries []LogEntry
+	var lastIncludedIndex int
+	var lastIncludedTerm int
 	if d.Decode(&currentTerm) != nil ||
 		d.Decode(&votedFor) != nil ||
-		d.Decode(&logEntries) != nil {
+		d.Decode(&logEntries) != nil ||
+		d.Decode(&lastIncludedIndex) != nil ||
+		d.Decode(&lastIncludedTerm) != nil {
 		return
 	}
 
 	rf.currentTerm = currentTerm
 	rf.votedFor = votedFor
 	rf.log = logEntries
+	rf.lastIncludedIndex = lastIncludedIndex
+	rf.lastIncludedTerm = lastIncludedTerm
+	if len(rf.log) == 0 {
+		rf.log = []LogEntry{{Term: rf.lastIncludedTerm}}
+	}
+	rf.commitIndex = rf.lastIncludedIndex
+	rf.lastApplied = rf.lastIncludedIndex
 }
 
 func (rf *Raft) encodeRaftState() []byte {
@@ -169,7 +184,13 @@ func (rf *Raft) encodeRaftState() []byte {
 	e.Encode(rf.currentTerm)
 	e.Encode(rf.votedFor)
 	e.Encode(rf.log)
+	e.Encode(rf.lastIncludedIndex)
+	e.Encode(rf.lastIncludedTerm)
 	return w.Bytes()
+}
+
+func (rf *Raft) saveStateAndSnapshot() {
+	rf.persister.SaveStateAndSnapshot(rf.encodeRaftState(), rf.snapshot)
 }
 
 // A service wants to switch to snapshot.  Only do so if Raft hasn't
@@ -268,6 +289,8 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.state = Follower
 	rf.votedFor = -1
 	rf.log = []LogEntry{{Term: 0}}
+	rf.lastIncludedIndex = 0
+	rf.lastIncludedTerm = 0
 	rf.commitIndex = 0
 	rf.lastApplied = 0
 	rf.electionRandom = rand.New(rand.NewSource(time.Now().UnixNano() + int64(me)))
@@ -277,6 +300,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
+	rf.snapshot = persister.ReadSnapshot()
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
