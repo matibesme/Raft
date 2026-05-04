@@ -208,7 +208,25 @@ func (rf *Raft) CondInstallSnapshot(lastIncludedTerm int, lastIncludedIndex int,
 // that index. Raft should now trim its log as much as possible.
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	// Your code here (2C).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
 
+	if index <= rf.lastIncludedIndex || index > rf.lastLogIndex() {
+		return
+	}
+
+	lastIncludedTerm := rf.termAt(index)
+	newLog := make([]LogEntry, 1, rf.lastLogIndex()-index+1)
+	newLog[0] = LogEntry{Term: lastIncludedTerm}
+	if index < rf.lastLogIndex() {
+		newLog = append(newLog, rf.log[rf.logPosition(index+1):]...)
+	}
+
+	rf.lastIncludedIndex = index
+	rf.lastIncludedTerm = lastIncludedTerm
+	rf.log = newLog
+	rf.snapshot = append([]byte(nil), snapshot...)
+	rf.saveStateAndSnapshot()
 }
 
 // example code to send a RequestVote RPC to a server.
@@ -245,6 +263,11 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 
 func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
 	ok := rf.peers[server].Call("Raft.AppendEntries", args, reply)
+	return ok
+}
+
+func (rf *Raft) sendInstallSnapshot(server int, args *InstallSnapshotArgs, reply *InstallSnapshotReply) bool {
+	ok := rf.peers[server].Call("Raft.InstallSnapshot", args, reply)
 	return ok
 }
 

@@ -67,6 +67,74 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	reply.Success = true
 }
 
+func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) {
+	rf.mu.Lock()
+	if !rf.validateInstallSnapshotTerm(args, reply) {
+		rf.mu.Unlock()
+		return
+	}
+
+	if args.LastIncludedIndex <= rf.lastIncludedIndex {
+		rf.mu.Unlock()
+		return
+	}
+
+	rf.compactLogToSnapshot(args)
+	rf.lastIncludedIndex = args.LastIncludedIndex
+	rf.lastIncludedTerm = args.LastIncludedTerm
+	rf.snapshot = append([]byte(nil), args.Data...)
+	rf.advanceSnapshotIndexes()
+	rf.saveStateAndSnapshot()
+
+	snapshotMsg := rf.buildSnapshotApplyMsg(args)
+	rf.mu.Unlock()
+
+	rf.applyCh <- snapshotMsg
+}
+
+func (rf *Raft) validateInstallSnapshotTerm(args *InstallSnapshotArgs, reply *InstallSnapshotReply) bool {
+	if args.Term < rf.currentTerm {
+		reply.Term = rf.currentTerm
+		return false
+	}
+
+	if args.Term > rf.currentTerm {
+		rf.becomeFollower(args.Term)
+	} else {
+		rf.state = Follower
+		rf.resetElectionTimer()
+	}
+	reply.Term = rf.currentTerm
+	return true
+}
+
+func (rf *Raft) compactLogToSnapshot(args *InstallSnapshotArgs) {
+	if args.LastIncludedIndex < rf.lastLogIndex() && rf.termAt(args.LastIncludedIndex) == args.LastIncludedTerm {
+		suffix := append([]LogEntry(nil), rf.log[rf.logPosition(args.LastIncludedIndex+1):]...)
+		rf.log = append([]LogEntry{{Term: args.LastIncludedTerm}}, suffix...)
+	} else {
+		rf.log = []LogEntry{{Term: args.LastIncludedTerm}}
+	}
+}
+
+func (rf *Raft) advanceSnapshotIndexes() {
+	if rf.commitIndex < rf.lastIncludedIndex {
+		rf.commitIndex = rf.lastIncludedIndex
+	}
+	if rf.lastApplied < rf.lastIncludedIndex {
+		rf.lastApplied = rf.lastIncludedIndex
+	}
+}
+
+func (rf *Raft) buildSnapshotApplyMsg(args *InstallSnapshotArgs) ApplyMsg {
+	return ApplyMsg{
+		SnapshotValid: true,
+		Snapshot:      append([]byte(nil), args.Data...),
+		SnapshotTerm:  args.LastIncludedTerm,
+		SnapshotIndex: args.LastIncludedIndex,
+	}
+}
+
 // the service using Raft (e.g. a k/v server) wants to start
 // agreement on the next command to be appended to Raft's log. if this
 // server isn't the leader, returns false. otherwise start the
@@ -126,6 +194,21 @@ func (rf *Raft) replicateToFollower(server int) {
 		return
 	}
 
+	if rf.nextIndex[server] <= rf.lastIncludedIndex {
+		args := rf.buildInstallSnapshotArgs()
+		rf.mu.Unlock()
+
+		reply := &InstallSnapshotReply{}
+		if !rf.sendInstallSnapshot(server, args, reply) {
+			return
+		}
+
+		rf.mu.Lock()
+		defer rf.mu.Unlock()
+		rf.handleInstallSnapshotReply(server, args, reply)
+		return
+	}
+
 	term := rf.currentTerm
 	nextIndex := rf.nextIndex[server]
 	prevLogIndex := nextIndex - 1
@@ -172,6 +255,30 @@ func (rf *Raft) replicateToFollower(server int) {
 		rf.nextIndex[server]--
 	}
 	go rf.replicateToFollower(server)
+}
+
+func (rf *Raft) buildInstallSnapshotArgs() *InstallSnapshotArgs {
+	return &InstallSnapshotArgs{
+		Term:              rf.currentTerm,
+		LeaderId:          rf.me,
+		LastIncludedIndex: rf.lastIncludedIndex,
+		LastIncludedTerm:  rf.lastIncludedTerm,
+		Data:              append([]byte(nil), rf.snapshot...),
+	}
+}
+
+func (rf *Raft) handleInstallSnapshotReply(server int, args *InstallSnapshotArgs, reply *InstallSnapshotReply) {
+	if reply.Term > rf.currentTerm {
+		rf.becomeFollower(reply.Term)
+		return
+	}
+
+	if rf.currentTerm != args.Term || rf.state != Leader {
+		return
+	}
+
+	rf.matchIndex[server] = args.LastIncludedIndex
+	rf.nextIndex[server] = args.LastIncludedIndex + 1
 }
 
 func (rf *Raft) lastLogIndex() int {
@@ -249,11 +356,4 @@ func (rf *Raft) applyCommittedEntries() {
 
 		time.Sleep(10 * time.Millisecond)
 	}
-}
-
-func min(a int, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
